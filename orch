@@ -1,0 +1,662 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ── Orchestra v3 (bash) ──────────────────────────────────────────────
+# Standalone orchestrator: 3 workers via tmux + file IPC + git worktrees
+# Dependencies: bash, tmux, jq, git, uuidgen
+
+ORCH_DIR=".orchestra"
+WORKERS="${ORCH_WORKERS:-builder crafter critic}"
+BRANCH_PREFIX="${ORCH_BRANCH_PREFIX:-orch}"
+STAGGER="${ORCH_STAGGER:-10}"
+POLL_INTERVAL="${ORCH_POLL_INTERVAL:-5}"
+TASK_TIMEOUT="${ORCH_TASK_TIMEOUT:-300}"
+WORKER_CMD="${ORCH_WORKER_CMD:-claude}"
+WORKER_FLAGS="${ORCH_WORKER_FLAGS:---dangerously-skip-permissions}"
+MERGE_ORDER="${ORCH_MERGE_ORDER:-builder critic crafter}"
+
+ROOT="$(pwd)"
+TMP="$ROOT/$ORCH_DIR/tmp"
+LOGS="$ROOT/$ORCH_DIR/logs"
+WORKTREES="$ROOT/$ORCH_DIR/worktrees"
+STATE="$TMP/state.json"
+
+# ── Helpers ───────────────────────────────────────────────────────────
+
+log() {
+  local level="${2:-INFO}"
+  local ts
+  ts="$(date +%H:%M:%S)"
+  printf '[%s] [%s] %s\n' "$ts" "$level" "$1"
+  mkdir -p "$LOGS"
+  printf '[%s] [%s] %s\n' "$ts" "$level" "$1" >> "$LOGS/orchestrator.log"
+}
+
+die() { log "$1" "ERROR"; exit 1; }
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+require_git() {
+  git rev-parse --git-dir >/dev/null 2>&1 || die "Not a git repository: $ROOT"
+}
+
+gen_task_id() {
+  uuidgen | tr -d '-' | cut -c1-12 | tr '[:upper:]' '[:lower:]'
+}
+
+# Atomic write: write to .tmp then rename
+atomic_write() {
+  local path="$1" content="$2"
+  printf '%s' "$content" > "${path}.tmp"
+  mv "${path}.tmp" "$path"
+}
+
+session_name() {
+  basename "$ROOT"
+}
+
+session_exists() {
+  tmux has-session -t "$(session_name)" 2>/dev/null
+}
+
+pane_exists() {
+  local worker="$1"
+  tmux list-windows -t "$(session_name)" -F '#{window_name}' 2>/dev/null | grep -qx "$worker"
+}
+
+pane_is_idle() {
+  local worker="$1" cmd
+  cmd="$(tmux list-panes -t "$(session_name):$worker" -F '#{pane_current_command}' 2>/dev/null)"
+  case "$cmd" in
+    zsh|bash|fish|sh|-zsh|-bash) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+branch_exists() {
+  git rev-parse --verify "$1" >/dev/null 2>&1
+}
+
+# Read a key from state.json (worker-level)
+state_get() {
+  local worker="$1" key="$2"
+  [ -f "$STATE" ] && jq -r ".workers.\"$worker\".\"$key\" // empty" "$STATE"
+}
+
+state_get_root() {
+  local key="$1"
+  [ -f "$STATE" ] && jq -r ".\"$key\" // empty" "$STATE"
+}
+
+# Set a key on a worker in state.json
+state_set_worker() {
+  local worker="$1" key="$2" value="$3"
+  local tmp
+  tmp="$(jq --arg w "$worker" --arg k "$key" --arg v "$value" \
+    '.workers[$w][$k] = $v' "$STATE")"
+  atomic_write "$STATE" "$tmp"
+}
+
+state_set_root() {
+  local key="$1" value="$2"
+  local tmp
+  tmp="$(jq --arg k "$key" --arg v "$value" '.[$k] = $v' "$STATE")"
+  atomic_write "$STATE" "$tmp"
+}
+
+state_set_root_int() {
+  local key="$1" value="$2"
+  local tmp
+  tmp="$(jq --arg k "$key" --argjson v "$value" '.[$k] = $v' "$STATE")"
+  atomic_write "$STATE" "$tmp"
+}
+
+# ── Commands ──────────────────────────────────────────────────────────
+
+cmd_init() {
+  require_git
+  require_cmd tmux
+  require_cmd jq
+  require_cmd uuidgen
+
+  # Dirs
+  mkdir -p "$TMP" "$LOGS" "$WORKTREES"
+
+  # Gitignore
+  local gi="$ROOT/.gitignore"
+  if [ -f "$gi" ]; then
+    grep -q '.orchestra/' "$gi" || printf '\n.orchestra/\n' >> "$gi"
+  else
+    printf '.orchestra/\n' > "$gi"
+  fi
+
+  # Branches + worktrees
+  for w in $WORKERS; do
+    local branch="$BRANCH_PREFIX/$w"
+    if ! branch_exists "$branch"; then
+      git branch "$branch"
+      log "Created branch: $branch"
+    fi
+
+    local wt="$WORKTREES/$w"
+    if [ ! -d "$wt" ]; then
+      git worktree add "$wt" "$branch"
+      log "Created worktree: $w → $branch"
+    else
+      log "Worktree exists: $w"
+    fi
+  done
+
+  # tmux session
+  local sess
+  sess="$(session_name)"
+  if session_exists; then
+    log "tmux session '$sess' exists, ensuring all windows..."
+    for w in $WORKERS; do
+      if ! pane_exists "$w"; then
+        tmux new-window -t "$sess" -n "$w" -c "$WORKTREES/$w"
+        log "  added window: $w"
+      fi
+    done
+  else
+    local first=true
+    for w in $WORKERS; do
+      if $first; then
+        tmux new-session -d -s "$sess" -n "$w" -c "$WORKTREES/$w"
+        first=false
+      else
+        tmux new-window -t "$sess" -n "$w" -c "$WORKTREES/$w"
+      fi
+    done
+    log "Created tmux session: $sess"
+  fi
+
+  # Task stubs
+  for w in $WORKERS; do
+    local tf="$TMP/$w.task"
+    [ -f "$tf" ] || printf '# Task for %s\n# Replace this with the actual task before dispatch.\n' "$w" > "$tf"
+  done
+
+  # State
+  local workers_json='{}'
+  for w in $WORKERS; do
+    workers_json="$(printf '%s' "$workers_json" | jq \
+      --arg w "$w" --arg b "$BRANCH_PREFIX/$w" \
+      '.[$w] = {"status":"idle","task_id":null,"branch":$b}')"
+  done
+
+  atomic_write "$STATE" "$(jq -n \
+    --arg session "$sess" \
+    --arg project "$ROOT" \
+    --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson workers "$workers_json" \
+    '{session:$session, project:$project, loop:0, created_at:$created, workers:$workers}')"
+
+  log "Initialized orchestra"
+  log "  session:  $sess"
+  log "  workers:  $WORKERS"
+  log ""
+  log "Next steps:"
+  log "  1. Edit task files in $TMP/"
+  for w in $WORKERS; do
+    log "     - $w.task"
+  done
+  log "  2. Run: orch dispatch"
+}
+
+cmd_health() {
+  log "Running health checks..."
+  local all_ok=true
+
+  for w in $WORKERS; do
+    local p_ok=N wt_ok=N br_ok=N on_ok=N sh_ok=N
+
+    pane_exists "$w" && p_ok=Y
+    [ -d "$WORKTREES/$w" ] && wt_ok=Y
+    branch_exists "$BRANCH_PREFIX/$w" && br_ok=Y
+
+    if [ "$wt_ok" = "Y" ]; then
+      local actual
+      actual="$(git -C "$WORKTREES/$w" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+      [ "$actual" = "$BRANCH_PREFIX/$w" ] && on_ok=Y
+    fi
+
+    [ "$p_ok" = "Y" ] && pane_is_idle "$w" && sh_ok=Y
+
+    local status="OK"
+    if [ "$p_ok$wt_ok$br_ok$on_ok$sh_ok" != "YYYYY" ]; then
+      status="FAIL"
+      all_ok=false
+    fi
+
+    printf '  %-10s %s  [pane=%s worktree=%s branch=%s on_branch=%s shell_ready=%s]\n' \
+      "$w" "$status" "$p_ok" "$wt_ok" "$br_ok" "$on_ok" "$sh_ok"
+  done
+
+  $all_ok && log "All workers healthy." || log "Some workers failed health check." "WARN"
+  $all_ok
+}
+
+cmd_dispatch() {
+  local loop
+  loop="$(state_get_root loop)"
+  loop=$(( ${loop:-0} + 1 ))
+  state_set_root_int "loop" "$loop"
+
+  local dispatched=0 i=0 wcount
+  wcount="$(echo $WORKERS | wc -w | tr -d ' ')"
+
+  for w in $WORKERS; do
+    local tf="$TMP/$w.task"
+    if [ ! -f "$tf" ]; then
+      log "SKIP $w: no .task file"
+      continue
+    fi
+
+    if grep -q 'Replace this with the actual task' "$tf" 2>/dev/null; then
+      log "SKIP $w: task file is a stub (not edited)"
+      continue
+    fi
+
+    local task_id content wrapped
+    task_id="$(gen_task_id)"
+    content="$(cat "$tf")"
+
+    # Build wrapper
+    local orch_abs="$ROOT/$ORCH_DIR"
+    wrapped="[ROLE=$w] TASK_ID=$task_id LOOP=$loop
+You are the $w worker. Stay strictly in your role.
+
+You are working in a git worktree on branch $BRANCH_PREFIX/$w.
+Commit your changes to this branch. Stay within your assigned scope.
+
+TASK:
+$content
+
+OUTPUT CONTRACT (MANDATORY):
+When you are completely finished, you MUST create these two files.
+Use absolute paths exactly as shown.
+
+1) Write your summary to:
+   $orch_abs/tmp/$w.out
+   The FIRST LINE of this file must be exactly:
+   TASK_ID=$task_id
+   Followed by your summary of what you did.
+
+2) Then create the completion signal (use atomic write: write to .done.tmp, then mv):
+   $orch_abs/tmp/$w.done
+   Contents — valid JSON:
+   {\"task_id\":\"$task_id\",\"ts\":\"<ISO8601>\",\"exit_code\":0,\"summary\":\"<one_line>\",\"files_changed\":[],\"commands_run\":[]}
+
+3) If you cannot complete the task, still write BOTH files but
+   set exit_code to 1 and add a \"blockers\" field explaining why.
+
+CRITICAL: The orchestrator polls for the .done file to know you finished.
+If you do not create it, the orchestrator will consider you stalled."
+
+    # Write prompt
+    atomic_write "$TMP/$w.prompt" "$wrapped"
+
+    # Clear previous outputs
+    rm -f "$TMP/$w.out" "$TMP/$w.done"
+
+    # Dispatch: run claude in the worker's worktree
+    local sess prompt_path
+    sess="$(session_name)"
+    prompt_path="$TMP/$w.prompt"
+
+    # Use a subshell command that reads the prompt file and passes it to claude
+    # This avoids all quoting issues — Python reads the file, passes as argument
+    tmux send-keys -t "$sess:$w" \
+      "python3 -c \"import subprocess,sys; p=open('$prompt_path').read(); sys.exit(subprocess.run(['$WORKER_CMD','-p',p,'${WORKER_FLAGS}'],cwd='$WORKTREES/$w').returncode)\"" \
+      Enter
+
+    # Update state
+    state_set_worker "$w" "status" "busy"
+    state_set_worker "$w" "task_id" "$task_id"
+    state_set_worker "$w" "dispatched_at" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    log "DISPATCHED $w  task_id=$task_id  loop=$loop"
+    dispatched=$((dispatched + 1))
+    i=$((i + 1))
+
+    # Stagger
+    if [ "$i" -lt "$wcount" ] && [ "$STAGGER" -gt 0 ]; then
+      log "  stagger: ${STAGGER}s"
+      sleep "$STAGGER"
+    fi
+  done
+
+  if [ "$dispatched" -gt 0 ]; then
+    log "Dispatch complete: $dispatched workers, loop $loop"
+    log "Run: orch poll"
+  else
+    log "No tasks dispatched. Edit .task files first." "WARN"
+  fi
+}
+
+cmd_poll() {
+  local timeout="${1:-$TASK_TIMEOUT}"
+  local interval="${2:-$POLL_INTERVAL}"
+  local start
+  start="$(date +%s)"
+
+  log "Polling for worker completions..."
+  log "  timeout: ${timeout}s  interval: ${interval}s"
+
+  while true; do
+    local busy_list="" busy_count=0
+
+    for w in $WORKERS; do
+      local status
+      status="$(state_get "$w" "status")"
+      [ "$status" = "busy" ] || continue
+
+      local expected_tid
+      expected_tid="$(state_get "$w" "task_id")"
+      local done_file="$TMP/$w.done"
+
+      if [ -f "$done_file" ]; then
+        local file_tid file_exit
+        file_tid="$(jq -r '.task_id // empty' "$done_file" 2>/dev/null)"
+        file_exit="$(jq -r '.exit_code // 0' "$done_file" 2>/dev/null)"
+
+        if [ "$file_tid" = "$expected_tid" ]; then
+          if [ "$file_exit" = "0" ]; then
+            state_set_worker "$w" "status" "done"
+            state_set_worker "$w" "completed_at" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            log "DONE  $w  task_id=$expected_tid"
+          else
+            state_set_worker "$w" "status" "blocked"
+            state_set_worker "$w" "completed_at" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            log "BLOCKED  $w  task_id=$expected_tid"
+          fi
+          continue
+        else
+          log "STALE .done for $w (wrong task_id) — ignoring"
+        fi
+      fi
+
+      busy_list="$busy_list $w"
+      busy_count=$((busy_count + 1))
+    done
+
+    [ "$busy_count" -eq 0 ] && { log "All workers resolved."; break; }
+
+    local now elapsed remaining
+    now="$(date +%s)"
+    elapsed=$((now - start))
+    remaining=$((timeout - elapsed))
+
+    if [ "$elapsed" -ge "$timeout" ]; then
+      for w in $busy_list; do
+        state_set_worker "$w" "status" "stalled"
+        log "STALLED  $w  (timeout after ${elapsed}s)" "WARN"
+      done
+      break
+    fi
+
+    log "  waiting... $busy_count busy [$( echo $busy_list | xargs )]  ${remaining}s remaining"
+    sleep "$interval"
+  done
+
+  echo
+  cmd_check
+}
+
+cmd_check() {
+  local loop
+  loop="$(state_get_root loop)"
+
+  printf '\n  Orchestra: %s  |  Loop: %s\n' "$(session_name)" "${loop:-0}"
+  printf '  %-12s %-12s %-14s %-8s %-8s\n' "Worker" "Status" "Task ID" ".done" ".out"
+  printf '  %-12s %-12s %-14s %-8s %-8s\n' "────────────" "────────────" "──────────────" "────────" "────────"
+
+  for w in $WORKERS; do
+    local status tid has_done has_out
+    status="$(state_get "$w" "status")"
+    tid="$(state_get "$w" "task_id")"
+    [ -z "$status" ] && status="idle"
+    [ -z "$tid" ] && tid="—"
+
+    has_done="—"; [ -f "$TMP/$w.done" ] && has_done="yes"
+    has_out="—"; [ -f "$TMP/$w.out" ] && has_out="yes"
+
+    printf '  %-12s %-12s %-14s %-8s %-8s\n' "$w" "$status" "${tid:0:12}" "$has_done" "$has_out"
+  done
+  echo
+}
+
+cmd_stop() {
+  local sess
+  sess="$(session_name)"
+  for w in $WORKERS; do
+    if pane_exists "$w"; then
+      tmux send-keys -t "$sess:$w" C-c ""
+      log "Sent Ctrl-C to $w"
+    fi
+  done
+}
+
+cmd_cleanup() {
+  local full="${1:-false}"
+
+  for w in $WORKERS; do
+    rm -f "$TMP/$w.task" "$TMP/$w.prompt" "$TMP/$w.out" "$TMP/$w.done"
+  done
+  rm -f "$STATE"
+  log "Cleaned IPC files."
+
+  if [ "$full" = "true" ]; then
+    for w in $WORKERS; do
+      local wt="$WORKTREES/$w"
+      [ -d "$wt" ] && git worktree remove --force "$wt" 2>/dev/null && log "Removed worktree: $w"
+      branch_exists "$BRANCH_PREFIX/$w" && git branch -D "$BRANCH_PREFIX/$w" >/dev/null 2>&1 && log "Removed branch: $BRANCH_PREFIX/$w"
+    done
+
+    session_exists && tmux kill-session -t "$(session_name)" && log "Killed tmux session: $(session_name)"
+    [ -d "$ROOT/$ORCH_DIR" ] && rm -rf "$ROOT/$ORCH_DIR" && log "Removed $ORCH_DIR/"
+    log "Full cleanup complete."
+  fi
+}
+
+cmd_merge() {
+  local merged=0
+
+  # Collect done workers in merge order
+  local ready=""
+  for w in $MERGE_ORDER; do
+    local status
+    status="$(state_get "$w" "status")"
+    [ "$status" = "done" ] && ready="$ready $w"
+  done
+
+  ready="$(echo $ready | xargs)"
+  if [ -z "$ready" ]; then
+    log "No workers with status 'done' to merge."
+    return
+  fi
+
+  log "Merge order: $(echo $ready | tr ' ' ' → ')"
+  log ""
+
+  for w in $ready; do
+    local branch="$BRANCH_PREFIX/$w"
+    log "Merging $branch..."
+
+    local loop
+    loop="$(state_get_root loop)"
+
+    if ! git merge "$branch" --no-ff -m "merge: $branch (loop ${loop:-?})" 2>/dev/null; then
+      log "MERGE CONFLICT on $branch:" "ERROR"
+      log "Resolve manually, then continue."
+      return 1
+    fi
+
+    log "  merged $branch successfully"
+    merged=$((merged + 1))
+  done
+
+  log "All $merged branches merged."
+  log "Run tests to validate, then: orch rebase"
+}
+
+cmd_rebase() {
+  for w in $WORKERS; do
+    local wt="$WORKTREES/$w"
+    [ -d "$wt" ] || continue
+
+    if git -C "$wt" rebase HEAD 2>/dev/null; then
+      log "  rebased $BRANCH_PREFIX/$w"
+    else
+      log "  rebase failed for $BRANCH_PREFIX/$w" "WARN"
+      git -C "$wt" rebase --abort 2>/dev/null
+    fi
+  done
+  log "Worktrees updated."
+}
+
+cmd_redispatch() {
+  local targets="${*:-}"
+
+  # If no specific workers given, find stalled/blocked ones
+  if [ -z "$targets" ]; then
+    for w in $WORKERS; do
+      local status
+      status="$(state_get "$w" "status")"
+      case "$status" in
+        stalled|blocked|idle) targets="$targets $w" ;;
+      esac
+    done
+    targets="$(echo $targets | xargs)"
+  fi
+
+  if [ -z "$targets" ]; then
+    log "No workers to redispatch."
+    return
+  fi
+
+  local i=0 tcount
+  tcount="$(echo $targets | wc -w | tr -d ' ')"
+
+  for w in $targets; do
+    local tf="$TMP/$w.task"
+    [ -f "$tf" ] || { log "SKIP $w: no .task file"; continue; }
+
+    local task_id content wrapped
+    task_id="$(gen_task_id)"
+    content="$(cat "$tf")"
+    local loop
+    loop="$(state_get_root loop)"
+    local orch_abs="$ROOT/$ORCH_DIR"
+
+    wrapped="[ROLE=$w] TASK_ID=$task_id LOOP=${loop:-0}
+You are the $w worker. Stay strictly in your role.
+
+You are working in a git worktree on branch $BRANCH_PREFIX/$w.
+Commit your changes to this branch. Stay within your assigned scope.
+
+TASK:
+$content
+
+OUTPUT CONTRACT (MANDATORY):
+When you are completely finished, you MUST create these two files.
+Use absolute paths exactly as shown.
+
+1) Write your summary to:
+   $orch_abs/tmp/$w.out
+   The FIRST LINE of this file must be exactly:
+   TASK_ID=$task_id
+   Followed by your summary of what you did.
+
+2) Then create the completion signal (use atomic write: write to .done.tmp, then mv):
+   $orch_abs/tmp/$w.done
+   Contents — valid JSON:
+   {\"task_id\":\"$task_id\",\"ts\":\"<ISO8601>\",\"exit_code\":0,\"summary\":\"<one_line>\",\"files_changed\":[],\"commands_run\":[]}
+
+3) If you cannot complete the task, still write BOTH files but
+   set exit_code to 1 and add a \"blockers\" field explaining why.
+
+CRITICAL: The orchestrator polls for the .done file to know you finished.
+If you do not create it, the orchestrator will consider you stalled."
+
+    atomic_write "$TMP/$w.prompt" "$wrapped"
+    rm -f "$TMP/$w.out" "$TMP/$w.done"
+
+    local sess prompt_path
+    sess="$(session_name)"
+    prompt_path="$TMP/$w.prompt"
+
+    tmux send-keys -t "$sess:$w" \
+      "python3 -c \"import subprocess,sys; p=open('$prompt_path').read(); sys.exit(subprocess.run(['$WORKER_CMD','-p',p,'${WORKER_FLAGS}'],cwd='$WORKTREES/$w').returncode)\"" \
+      Enter
+
+    state_set_worker "$w" "status" "busy"
+    state_set_worker "$w" "task_id" "$task_id"
+    state_set_worker "$w" "dispatched_at" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    log "RE-DISPATCHED $w  task_id=$task_id"
+    i=$((i + 1))
+
+    if [ "$i" -lt "$tcount" ] && [ "$STAGGER" -gt 0 ]; then
+      sleep "$STAGGER"
+    fi
+  done
+}
+
+cmd_logs() {
+  local target="${1:-orchestrator}"
+  local lf="$LOGS/$target.log"
+  [ -f "$lf" ] && tail -f "$lf" || echo "No log file: $lf"
+}
+
+# ── Usage ─────────────────────────────────────────────────────────────
+
+usage() {
+  cat <<'EOF'
+orch — Orchestra v3 (bash)
+
+Usage: orch <command> [args]
+
+Commands:
+  init                Set up .orchestra/, tmux, branches, worktrees
+  health              Preflight check on all workers
+  dispatch            Read .task files, wrap + send to workers
+  poll [timeout] [interval]   Wait for workers to complete
+  check               Non-blocking status report
+  stop                Send Ctrl-C to all workers
+  cleanup [--full]    Remove IPC files (--full = everything)
+  merge               Merge done branches into current branch
+  rebase              Rebase worker branches onto current HEAD
+  redispatch [w...]   Re-dispatch stalled/blocked workers
+  logs [worker]       Tail orchestrator or worker log
+
+Environment:
+  ORCH_WORKERS        Worker names (default: "builder crafter critic")
+  ORCH_STAGGER        Seconds between dispatches (default: 10)
+  ORCH_POLL_INTERVAL  Poll interval seconds (default: 5)
+  ORCH_TASK_TIMEOUT   Task timeout seconds (default: 300)
+  ORCH_WORKER_CMD     Worker CLI command (default: claude)
+  ORCH_MERGE_ORDER    Merge order (default: "builder critic crafter")
+EOF
+}
+
+# ── Main ──────────────────────────────────────────────────────────────
+
+case "${1:-}" in
+  init)       cmd_init ;;
+  health)     cmd_health ;;
+  dispatch)   cmd_dispatch ;;
+  poll)       cmd_poll "${2:-}" "${3:-}" ;;
+  check)      cmd_check ;;
+  stop)       cmd_stop ;;
+  cleanup)    cmd_cleanup "$( [ "${2:-}" = "--full" ] && echo true || echo false )" ;;
+  merge)      cmd_merge ;;
+  rebase)     cmd_rebase ;;
+  redispatch) shift; cmd_redispatch "$@" ;;
+  logs)       cmd_logs "${2:-}" ;;
+  -h|--help|help|"") usage ;;
+  *)          echo "Unknown command: $1"; usage; exit 1 ;;
+esac
