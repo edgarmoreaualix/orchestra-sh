@@ -12,8 +12,24 @@ STAGGER="${ORCH_STAGGER:-10}"
 POLL_INTERVAL="${ORCH_POLL_INTERVAL:-5}"
 TASK_TIMEOUT="${ORCH_TASK_TIMEOUT:-300}"
 WORKER_CMD="${ORCH_WORKER_CMD:-claude}"
-WORKER_FLAGS="${ORCH_WORKER_FLAGS:---dangerously-skip-permissions}"
+WORKER_FLAGS="${ORCH_WORKER_FLAGS:---dangerously-bypass-approvals-and-sandbox}"
 MERGE_ORDER="${ORCH_MERGE_ORDER:-builder critic crafter}"
+
+# Per-worker command override: ORCH_WORKER_CMD_<name> and ORCH_WORKER_FLAGS_<name>
+# Example: ORCH_WORKER_CMD_pm="claude" ORCH_WORKER_FLAGS_pm="--model sonnet --dangerously-bypass-approvals-and-sandbox"
+get_worker_cmd() {
+  local worker="$1"
+  local var_name="ORCH_WORKER_CMD_${worker}"
+  local val="${!var_name:-}"
+  [ -n "$val" ] && echo "$val" || echo "$WORKER_CMD"
+}
+
+get_worker_flags() {
+  local worker="$1"
+  local var_name="ORCH_WORKER_FLAGS_${worker}"
+  local val="${!var_name:-}"
+  [ -n "$val" ] && echo "$val" || echo "$WORKER_FLAGS"
+}
 
 ROOT="$(pwd)"
 TMP="$ROOT/$ORCH_DIR/tmp"
@@ -272,6 +288,8 @@ You are the $w worker. Stay strictly in your role.
 You are working in a git worktree on branch $BRANCH_PREFIX/$w.
 Commit your changes to this branch. Stay within your assigned scope.
 
+COMMIT RULE: Commit per feature, NOT per task. Each function, component, or file gets its own commit. Format: type(scope): what and why. Never lump everything into one big commit.
+
 TASK:
 $content
 
@@ -302,15 +320,19 @@ If you do not create it, the orchestrator will consider you stalled."
     # Clear previous outputs
     rm -f "$TMP/$w.out" "$TMP/$w.done"
 
-    # Dispatch: run claude in the worker's worktree
-    local sess prompt_path
+    # Dispatch: run worker CLI in the worker's worktree
+    local sess prompt_path wcmd wflags
     sess="$(session_name)"
     prompt_path="$TMP/$w.prompt"
+    wcmd="$(get_worker_cmd "$w")"
+    wflags="$(get_worker_flags "$w")"
 
-    # Use a subshell command that reads the prompt file and passes it to claude
+    # Build command list for subprocess. Split cmd+flags into proper array elements.
     # This avoids all quoting issues — Python reads the file, passes as argument
+    local py_cmd_list
+    py_cmd_list="['$(echo "$wcmd $wflags" | sed "s/ /','/g")',p]"
     tmux send-keys -t "$sess:$w" \
-      "python3 -c \"import subprocess,sys; p=open('$prompt_path').read(); sys.exit(subprocess.run(['$WORKER_CMD','-p',p,'${WORKER_FLAGS}'],cwd='$WORKTREES/$w').returncode)\"" \
+      "python3 -c \"import subprocess,sys; p=open('$prompt_path').read(); sys.exit(subprocess.run($py_cmd_list,cwd='$WORKTREES/$w').returncode)\"" \
       Enter
 
     # Update state
@@ -318,7 +340,7 @@ If you do not create it, the orchestrator will consider you stalled."
     state_set_worker "$w" "task_id" "$task_id"
     state_set_worker "$w" "dispatched_at" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-    log "DISPATCHED $w  task_id=$task_id  loop=$loop"
+    log "DISPATCHED $w  task_id=$task_id  cmd=$wcmd  loop=$loop"
     dispatched=$((dispatched + 1))
     i=$((i + 1))
 
@@ -558,6 +580,8 @@ You are the $w worker. Stay strictly in your role.
 You are working in a git worktree on branch $BRANCH_PREFIX/$w.
 Commit your changes to this branch. Stay within your assigned scope.
 
+COMMIT RULE: Commit per feature, NOT per task. Each function, component, or file gets its own commit. Format: type(scope): what and why. Never lump everything into one big commit.
+
 TASK:
 $content
 
@@ -585,19 +609,23 @@ If you do not create it, the orchestrator will consider you stalled."
     atomic_write "$TMP/$w.prompt" "$wrapped"
     rm -f "$TMP/$w.out" "$TMP/$w.done"
 
-    local sess prompt_path
+    local sess prompt_path wcmd wflags
     sess="$(session_name)"
     prompt_path="$TMP/$w.prompt"
+    wcmd="$(get_worker_cmd "$w")"
+    wflags="$(get_worker_flags "$w")"
 
+    local py_cmd_list
+    py_cmd_list="['$(echo "$wcmd $wflags" | sed "s/ /','/g")',p]"
     tmux send-keys -t "$sess:$w" \
-      "python3 -c \"import subprocess,sys; p=open('$prompt_path').read(); sys.exit(subprocess.run(['$WORKER_CMD','-p',p,'${WORKER_FLAGS}'],cwd='$WORKTREES/$w').returncode)\"" \
+      "python3 -c \"import subprocess,sys; p=open('$prompt_path').read(); sys.exit(subprocess.run($py_cmd_list,cwd='$WORKTREES/$w').returncode)\"" \
       Enter
 
     state_set_worker "$w" "status" "busy"
     state_set_worker "$w" "task_id" "$task_id"
     state_set_worker "$w" "dispatched_at" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-    log "RE-DISPATCHED $w  task_id=$task_id"
+    log "RE-DISPATCHED $w  task_id=$task_id  cmd=$wcmd"
     i=$((i + 1))
 
     if [ "$i" -lt "$tcount" ] && [ "$STAGGER" -gt 0 ]; then
@@ -639,7 +667,13 @@ Environment:
   ORCH_POLL_INTERVAL  Poll interval seconds (default: 5)
   ORCH_TASK_TIMEOUT   Task timeout seconds (default: 300)
   ORCH_WORKER_CMD     Worker CLI command (default: claude)
+  ORCH_WORKER_FLAGS   Worker CLI flags (default: --dangerously-bypass-approvals-and-sandbox)
   ORCH_MERGE_ORDER    Merge order (default: "builder critic crafter")
+
+Per-worker overrides:
+  ORCH_WORKER_CMD_<name>    Override CLI for a specific worker
+  ORCH_WORKER_FLAGS_<name>  Override flags for a specific worker
+  Example: ORCH_WORKER_CMD_pm=claude ORCH_WORKER_FLAGS_pm="--model sonnet --dangerously-bypass-approvals-and-sandbox"
 EOF
 }
 
